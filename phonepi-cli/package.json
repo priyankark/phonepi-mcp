@@ -1,6 +1,6 @@
 {
   "name": "phonepi-cli",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "AI-powered CLI client for PhonePi MCP - Control your phone from the command line",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
