@@ -14,7 +14,7 @@ export class PhonePiClient {
   private verbose: boolean;
   private messages: AIMessage[] = [];
   private readonly MAX_MESSAGE_HISTORY = 10;
-  private readonly MODEL_VERSION = "claude-3-7-sonnet-20250219";
+  private readonly MODEL_VERSION = process.env.PHONEPI_MODEL || "claude-sonnet-5-6";
 
   constructor(config: PhonePiConfig, verbose = false) {
     if (!config.anthropicApiKey) {
@@ -163,7 +163,7 @@ export class PhonePiClient {
     try {
       const response = await this.anthropic.messages.create({
         model: this.MODEL_VERSION,
-        max_tokens: 1000,
+        max_tokens: 8192,
         messages,
         tools: this.tools,
       });
@@ -199,15 +199,16 @@ export class PhonePiClient {
 
             const followUpResponse = await this.anthropic.messages.create({
               model: this.MODEL_VERSION,
-              max_tokens: 1000,
+              max_tokens: 8192,
               messages: this.messages.map((msg) => ({
                 role: msg.role,
                 content: msg.content,
               })),
             });
 
-            if (followUpResponse.content[0].type === "text") {
-              finalText.push(followUpResponse.content[0].text);
+            // Thinking blocks can come before the text.
+            for (const block of followUpResponse.content) {
+              if (block.type === "text") finalText.push(block.text);
             }
           } catch (toolError) {
             this.log(`Error executing tool ${toolName}: ${toolError}`);

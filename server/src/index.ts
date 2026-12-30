@@ -7,7 +7,8 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { WebSocket, WebSocketServer, VerifyClientCallbackSync } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
+import { MAX_PAYLOAD, normalizeAddress, refusal } from "./access.js";
 import { IncomingMessage } from "http";
 
 // Toggle this to true to enable debug logging for websocket
@@ -37,6 +38,7 @@ class PhonePiMCPServer {
   private server: Server;
   private wss: WebSocketServer | null = null;
   private phoneConnection: WebSocket | null = null;
+  private phoneAddress: string | null = null;
   private pendingRequests: Map<string, (response: any) => void> = new Map();
   private requestCounter = 0;
   private lastPing: number = 0;
@@ -70,11 +72,20 @@ class PhonePiMCPServer {
       console.error(`Starting WebSocket server on port ${this.serverPort}...`);
       this.wss = new WebSocketServer({
         port: this.serverPort,
-        host: "0.0.0.0", // Explicitly listen on all interfaces
+        // Set PHONEPI_HOST to a single interface (for example a Tailscale IP) to narrow this.
+        host: process.env.PHONEPI_HOST || "0.0.0.0",
+        maxPayload: MAX_PAYLOAD,
         verifyClient: (info: { req: IncomingMessage }) => {
-          const address = info.req.socket.remoteAddress;
-          console.error(`Connection attempt from ${address || "unknown"}`);
-          return true;
+          const connected =
+            this.phoneConnection?.readyState === WebSocket.OPEN ? this.phoneAddress : null;
+          const reason = refusal(info.req, connected);
+          const address = info.req.socket.remoteAddress || "unknown";
+          console.error(
+            reason
+              ? `Refused connection from ${address}: ${reason}`
+              : `Connection attempt from ${address}`
+          );
+          return reason === null;
         },
         clientTracking: true,
         perMessageDeflate: {
@@ -219,13 +230,14 @@ class PhonePiMCPServer {
       return;
     }
 
-    this.wss.on("connection", (ws) => {
+    this.wss.on("connection", (ws, req) => {
       // If there's an existing connection, close it
       if (this.phoneConnection) {
         this.phoneConnection.close();
       }
 
       this.phoneConnection = ws;
+      this.phoneAddress = normalizeAddress(req.socket.remoteAddress);
       this.lastPing = Date.now();
       console.error("[WebSocket] Phone connected");
 
@@ -309,7 +321,7 @@ class PhonePiMCPServer {
       } else if (message.type === "response") {
         if (!message.requestId) {
           console.error(
-            `[WebSocket] Response missing requestId: ${JSON.stringify(message)}`
+            "[WebSocket] Response missing requestId"
           );
           return;
         }
@@ -328,7 +340,7 @@ class PhonePiMCPServer {
         }
       } else if (message.type === "request") {
         console.error(
-          `[WebSocket] Received request from phone: ${JSON.stringify(message)}`
+          `[WebSocket] Received request from phone: ${String(message.tool).slice(0, 100)}`
         );
         this.handleIncomingRequest(ws, message);
       } else if (message.type === "ping") {

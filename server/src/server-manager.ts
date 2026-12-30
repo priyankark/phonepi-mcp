@@ -1,11 +1,11 @@
 #!/usr/bin/env node
-import { spawn, ChildProcess, StdioOptions } from 'child_process';
+import { execFile, spawn, ChildProcess, StdioOptions } from 'child_process';
 import * as path from 'path';
 import * as fs from 'fs';
 import * as net from 'net';
 import * as os from 'os';
 import { fileURLToPath } from 'url';
-import { exec } from 'child_process';
+import { promisify } from 'util';
 
 // Get the directory name of the current module
 const __filename = fileURLToPath(import.meta.url);
@@ -18,29 +18,62 @@ const PORT_FILE = path.join(PID_DIR, 'server.port');
 
 // Ensure the PID directory exists
 if (!fs.existsSync(PID_DIR)) {
-  fs.mkdirSync(PID_DIR, { recursive: true });
+  fs.mkdirSync(PID_DIR, { recursive: true, mode: 0o700 });
 }
 
-/**
- * Force kill any process using the specified port
- */
-async function forceKillProcessOnPort(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    // Command to find and kill process on port (works on both Unix and Windows)
-    const cmd = process.platform === 'win32'
-      ? `for /f "tokens=5" %a in ('netstat -aon ^| find ":${port}"') do taskkill /F /PID %a`
-      : `lsof -i :${port} | grep LISTEN | awk '{print $2}' | xargs -r kill -9`;
-    
-    exec(cmd, (error) => {
-      if (error) {
-        console.error(`Failed to force kill process on port ${port}:`, error);
-        resolve(false);
-      } else {
-        console.error(`Successfully killed process on port ${port}`);
-        resolve(true);
-      }
-    });
-  });
+const run = promisify(execFile);
+const SERVER_SCRIPT = path.join(__dirname, 'index.js');
+
+/** True only for a PhonePi server, so a reused PID or another app is never killed. */
+export function isPhonePiCommand(command: string): boolean {
+  const normalized = command.replace(/\\/g, '/');
+  return normalized.includes(SERVER_SCRIPT.replace(/\\/g, '/')) ||
+    /phonepi-mcp\/(?:server\/)?dist\/index\.js/.test(normalized);
+}
+
+async function isPhonePiProcess(pid: number): Promise<boolean> {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    const { stdout } = process.platform === 'win32'
+      ? await run('powershell.exe', ['-NoProfile', '-Command', `(Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}').CommandLine`])
+      : await run('ps', ['-ww', '-p', String(pid), '-o', 'command=']);
+    return isPhonePiCommand(stdout);
+  } catch {
+    return false;
+  }
+}
+
+async function listeningPids(port: number): Promise<number[]> {
+  try {
+    if (process.platform === 'win32') {
+      const { stdout } = await run('netstat', ['-ano', '-p', 'TCP']);
+      return [...new Set(stdout.split(/\r?\n/).map(line => line.trim().split(/\s+/))
+        .filter(cols => cols[3] === 'LISTENING' && cols[1]?.endsWith(`:${port}`))
+        .map(cols => Number(cols[4])))];
+    }
+    const { stdout } = await run('lsof', ['-nP', '-t', `-iTCP:${port}`, '-sTCP:LISTEN']);
+    return stdout.split(/\s+/).filter(Boolean).map(Number);
+  } catch {
+    return [];
+  }
+}
+
+/** Stop a PhonePi server that is listening on the port, leaving any other app alone. */
+async function killServerOnPort(port: number): Promise<boolean> {
+  let killed = false;
+  for (const pid of await listeningPids(port)) {
+    if (!(await isPhonePiProcess(pid))) {
+      console.error(`Port ${port} is used by another program (PID: ${pid}); not stopping it.`);
+      continue;
+    }
+    try {
+      process.kill(pid);
+      killed = true;
+    } catch (error) {
+      console.error(`Failed to stop server process (PID: ${pid}):`, error);
+    }
+  }
+  return killed;
 }
 
 /**
@@ -210,7 +243,7 @@ export async function stopServer(): Promise<boolean> {
     // First try graceful shutdown using PID
     if (fs.existsSync(PID_FILE)) {
       const pid = parseInt(fs.readFileSync(PID_FILE, 'utf-8').trim());
-      if (pid) {
+      if (await isPhonePiProcess(pid)) {
         try {
           process.kill(pid);
           success = true;
@@ -220,9 +253,9 @@ export async function stopServer(): Promise<boolean> {
       }
     }
     
-    // If graceful shutdown failed or no PID file exists, force kill the process on the port
+    // If that failed or the PID file is stale, look for our server on the port
     if (!success) {
-      success = await forceKillProcessOnPort(port);
+      success = await killServerOnPort(port);
     }
     
     // Clean up PID and PORT files
@@ -233,8 +266,12 @@ export async function stopServer(): Promise<boolean> {
       fs.unlinkSync(PORT_FILE);
     }
     
-    // Double check the port is actually free
-    const stillRunning = await isServerRunning(port);
+    // Give the process a moment to exit, then check the port is actually free
+    let stillRunning = await isServerRunning(port);
+    for (let i = 0; stillRunning && success && i < 20; i++) {
+      await new Promise(resolve => setTimeout(resolve, 100));
+      stillRunning = await isServerRunning(port);
+    }
     if (stillRunning) {
       console.error(`Failed to free up port ${port} despite attempts`);
       return false;

@@ -21,6 +21,8 @@ Security is a high concern. Here are a few aspects taken into account around sec
 - The app and the server are linked over your local network. There's no 3p remote servers involved in linking.
 - It is highly recommended you use this app over a secure network. Avoid public networks like airports and restaurants.
 - Tailscale is highly recommended for creating a private & secure VPN to connect your phone and desktops
+- The server only accepts connections from private network, loopback and Tailscale addresses, and refuses connections opened by websites. While a phone is connected, a different device cannot replace it.
+- The phone link itself is not encrypted or password protected. On a network you share with others, set `PHONEPI_ALLOWED_IPS` to your phone's IP address (comma-separated for several), or set `PHONEPI_HOST` to your Tailscale IP so the server listens only there.
 
 ## Getting Started
 
